@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>PLUMBERS - A Pipe Adventure</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: linear-gradient(#79c1ea, #a8ddf2 60%, #bfe8f5);
+    overflow: hidden; touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    font-family: 'Courier New', monospace;
+  }
+  #wrap { position: fixed; inset: 0; }
+  #game {
+    position: absolute;
+    image-rendering: pixelated; image-rendering: crisp-edges;
+    background: #000;
+    box-shadow: 0 10px 40px rgba(10, 35, 60, 0.35);
+  }
+  /* Fullscreen toggle (bottom-right, over the ground area) */
+  #btnFS {
+    position: fixed; right: max(2vw, 10px); bottom: max(2vw, 10px); z-index: 6;
+    width: 44px; height: 44px; border-radius: 10px; cursor: pointer;
+    background: rgba(10, 25, 40, 0.5); border: 2px solid rgba(255, 255, 255, 0.55);
+    color: #fff; font-size: 22px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #btnFS:active { background: rgba(60, 120, 80, 0.65); }
+  body.touch #btnFS { bottom: calc(max(3vh, 14px) + 120px); }
+  /* Touch controls overlay */
+  #touch {
+    position: fixed; inset: 0; pointer-events: none; display: none; z-index: 5;
+  }
+  .tbtn {
+    position: absolute; bottom: max(3vh, 14px); width: 17vw; max-width: 84px; aspect-ratio: 1;
+    border-radius: 14px; background: rgba(20,28,40,.55); border: 2px solid rgba(140,220,160,.55);
+    pointer-events: auto; display: flex; align-items: center; justify-content: center;
+    color: #bfe8c8; font-weight: bold; font-size: clamp(18px, 6vw, 30px);
+    box-shadow: 0 3px 0 rgba(0,0,0,.4);
+  }
+  .tbtn:active, .tbtn.on { background: rgba(60,120,80,.6); }
+  #btnL { left: max(3vw, 14px); }
+  #btnR { left: calc(max(3vw, 14px) + 19vw); }
+  #btnJ { right: max(3vw, 14px); width: 21vw; max-width: 100px; border-color: rgba(255,190,80,.6); color: #ffd9a0; }
+  #btnPause { position: absolute; top: max(2vw, 10px); right: max(3vw, 14px); width: 13vw; max-width: 64px; aspect-ratio: auto;
+    height: 40px; font-size: clamp(14px, 4vw, 22px); pointer-events: auto; }
+  @media (min-aspect-ratio: 1/1) {
+    .tbtn { bottom: 4vh; }
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="480" height="288"></canvas></div>
+<div id="btnFS" title="Fullscreen (F)">&#9974;</div>
+<div id="touch">
+  <div class="tbtn" id="btnL">&#9668;</div>
+  <div class="tbtn" id="btnR">&#9658;</div>
+  <div class="tbtn" id="btnJ">JUMP</div>
+  <div class="tbtn" id="btnPause">II</div>
+</div>
+<script>
+"use strict";
+/* ============================================================
+   PLUMBERS - a 2D pipe adventure
+   Single-file game. Character sprite recovered 1:1 from the
+   official reference image (14x22 logical pixels).
+   Official logo: set LOGO_SRC to a base64 data URI to override
+   the built-in wordmark everywhere (menu, HUD, completion).
+   ============================================================ */
+var LOGO_SRC = null; // <-- paste official logo data URI here, e.g. 'data:image/png;base64,...'
+
+var VW = 480, VH = 288, TILE = 16;
+var cv = document.getElementById('game');
+var ctx = cv.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+/* storage that survives sandboxed iframes (preview panes block localStorage) */
+var STORE = (function() {
+  try {
+    var t = window.localStorage;
+    t.setItem('__plumbers_test', '1');
+    t.removeItem('__plumbers_test');
+    return t;
+  } catch (e) {
+    var mem = {};
+    return {
+      getItem: function(k) { return (k in mem) ? mem[k] : null; },
+      setItem: function(k, v) { mem[k] = String(v); },
+      removeItem: function(k) { delete mem[k]; }
+    };
+  }
+})();
+
+/* if anything fails at runtime, show it on the canvas instead of a black page */
+window.addEventListener('error', function(ev) {
+  try {
+    var g = ctx;
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.fillStyle = '#0b0e14'; g.fillRect(0, 0, VW, VH);
+    g.fillStyle = '#ff6a5a'; g.font = 'bold 13px monospace';
+    g.fillText('STARTUP ERROR', 24, 60);
+    g.fillStyle = '#e8e8e8'; g.font = '11px monospace';
+    var msg = String((ev && ev.message) || (ev && ev.error) || 'unknown').slice(0, 72);
+    g.fillText(msg, 24, 84);
+    g.fillStyle = '#8a94a0'; g.font = '10px monospace';
+    if (ev && ev.filename) g.fillText(String(ev.filename).split('/').pop() + ' :' + (ev.lineno || 0), 24, 102);
+    g.fillText('Reload the page to try again.', 24, 124);
+  } catch (e) {}
+});
+
+/* ---------- responsive scaling ---------- */
+function fit() {
+  // trust the layout viewport first: window.innerWidth can be wrong in
+  // sandboxed preview iframes (e.g. reports 300x150 inside a large pane)
+  var de = document.documentElement;
+  var w = (de && de.clientWidth) || window.innerWidth || 0;
+  var h = (de && de.clientHeight) || window.innerHeight || 0;
+  if (!w || !h) return; // not laid out yet
+  var touchPortrait = (typeof IS_TOUCH !== 'undefined' && IS_TOUCH && w < h);
+  var reserve = touchPortrait ? 130 : 0; // touch buttons in portrait
+  var s = Math.min(w / VW, (h - reserve) / VH);
+  // snap the scale to a multiple of 1/devicePixelRatio (an integer on normal
+  // screens) so every canvas pixel maps to whole screen pixels: crisp pixel
+  // art, no seams, character feet exactly on the ground line
+  var step = 1 / (window.devicePixelRatio || 1);
+  if (s >= 1) {
+    var snapped = Math.max(1, Math.floor((s + 0.001) / step) * step);
+    if (snapped >= s * 0.8) s = snapped;
+  }
+  var cw = Math.round(VW * s), ch = Math.round(VH * s);
+  cv.style.width = cw + 'px';
+  cv.style.height = ch + 'px';
+  // integer position keeps the canvas on exact CSS pixel boundaries
+  cv.style.left = Math.floor((w - cw) / 2) + 'px';
+  cv.style.top = Math.floor((h - reserve - ch) / 2) + 'px';
+}
+function toggleFS() {
+  try {
+    var d = document, el = d.documentElement;
+    if (d.fullscreenElement || d.webkitFullscreenElement) {
+      (d.exitFullscreen || d.webkitExitFullscreen).call(d);
+    } else {
+      var fn = el.requestFullscreen || el.webkitRequestFullscreen;
+      if (!fn) return;
+      var p = fn.call(el);
+      if (p && p.catch) p.catch(function() {}); // blocked (e.g. sandboxed preview)
+    }
+  } catch (e) {}
+}
+(function() {
+  var b = document.getElementById('btnFS');
+  b.addEventListener('pointerdown', function(e) { e.stopPropagation(); });
+  b.addEventListener('click', function(e) { e.stopPropagation(); audio(); toggleFS(); });
+})();
+window.addEventListener('resize', fit);
+window.addEventListener('orientationchange', fit);
+window.addEventListener('load', fit);
+if (window.visualViewport && window.visualViewport.addEventListener) window.visualViewport.addEventListener('resize', fit);
+if (window.ResizeObserver) new ResizeObserver(fit).observe(document.documentElement);
+setTimeout(fit, 100); setTimeout(fit, 400); setTimeout(fit, 1000);
+fit();
+var IS_TOUCH = (window.matchMedia && matchMedia('(pointer: coarse)').matches) || 'ontouchstart' in window;
+if (IS_TOUCH && document.body) document.body.classList.add('touch');
+
+/* ---------- tiny 5x7 pixel font ---------- */
+var FONT = {
+  'A':[14,17,17,31,17,17,17],'B':[30,17,17,30,17,17,30],'C':[14,17,16,16,16,17,14],
+  'D':[28,18,17,17,17,18,28],'E':[31,16,16,30,16,16,31],'F':[31,16,16,30,16,16,16],
+  'G':[14,17,16,23,17,17,15],'H':[17,17,17,31,17,17,17],'I':[14,4,4,4,4,4,14],
+  'J':[7,2,2,2,2,18,12],'K':[17,18,20,24,20,18,17],'L':[16,16,16,16,16,16,31],
+  'M':[17,27,21,21,17,17,17],'N':[17,25,21,19,17,17,17],'O':[14,17,17,17,17,17,14],
+  'P':[30,17,17,30,16,16,16],'Q':[14,17,17,17,21,18,13],'R':[30,17,17,30,20,18,17],
+  'S':[15,16,16,14,1,1,30],'T':[31,4,4,4,4,4,4],'U':[17,17,17,17,17,17,14],
+  'V':[17,17,17,17,17,10,4],'W':[17,17,17,21,21,27,17],'X':[17,17,10,4,10,17,17],
+  'Y':[17,17,10,4,4,4,4],'Z':[31,1,2,4,8,16,31],
+  '0':[14,17,19,21,25,17,14],'1':[4,12,4,4,4,4,14],'2':[14,17,1,2,4,8,31],
+  '3':[31,2,4,2,1,17,14],'4':[2,6,10,18,31,2,2],'5':[31,16,30,1,1,17,14],
+  '6':[6,8,16,30,17,17,14],'7':[31,1,2,4,8,8,8],'8':[14,17,17,14,17,17,14],
+  '9':[14,17,17,15,1,2,12],
+  ' ':[0,0,0,0,0,0,0],'.':[0,0,0,0,0,12,12],',':[0,0,0,0,12,4,8],
+  ':':[0,12,12,0,12,12,0],'!':[4,4,4,4,4,0,4],'?':[14,17,1,2,4,0,4],
+  '-':[0,0,0,31,0,0,0],'+':[0,4,4,31,4,4,0],'/':[1,1,2,4,8,16,16],
+  "'":[4,4,0,0,0,0,0],'(':[2,4,8,8,8,4,2],')':[8,4,2,2,2,4,8],
+  '<':[2,4,8,16,8,4,2],'>':[8,4,2,1,2,4,8],'*':[0,17,10,31,10,17,0],
+  '=':[0,0,31,0,31,0,0],'"':[10,10,0,0,0,0,0]
+};
+function drawText(g, str, x, y, scale, col) {
+  scale = scale || 1;
+  g.fillStyle = col || '#fff';
+  var cx = x;
+  for (var i = 0; i < str.length; i++) {
+    var gl = FONT[str.charAt(i)] || FONT['?'];
+    for (var r = 0; r < 7; r++) {
+      var bits = gl[r];
+      for (var c = 0; c < 5; c++) {
+        if (bits & (16 >> c)) g.fillRect(cx + c * scale, y + r * scale, scale, scale);
+      }
+    }
+    cx += 6 * scale;
+  }
+  return cx - x;
+}
+function textW(str, scale) { return str.length * 6 * (scale || 1); }
+// centered helper
+function textC(g, str, cx, y, scale, col) { drawText(g, str, Math.round(cx - textW(str, scale) / 2), y, scale, col); }
+// text with 1px shadow
+function textS(g, str, x, y, scale, col, sh) {
+  drawText(g, str, x + scale, y + scale, scale, sh || '#10131a');
+  drawText(g, str, x, y, scale, col);
+}
+function textCS(g, str, cx, y, scale, col, sh) {
+  var x = Math.round(cx - textW(str, scale) / 2);
+  textS(g, str, x, y, scale, col, sh);
+}
+
+/* ---------- character sprite (exact reference pixels, 14x22) ---------- */
+var PAL = {
+  A:'#e9b7b7', B:'#be6d30', C:'#2e2014', D:'#af632a', E:'#2b5743', F:'#414130',
+  G:'#ececec', H:'#2b2b1e', I:'#e08a4a', J:'#ffa40c', K:'#98531f', L:'#6c787e',
+  M:'#254c3a', N:'#e4b925', O:'#3e464b', P:'#443020', Q:'#a1554f', R:'#e4d052'
+};
+var BODY = [   // rows 0..16 - identical for every frame
+"...KDDBBBI....",
+"..KDDBBBBBI...",
+".KDDBBBBLGGG..",
+".KDDBBBLLGGG..",
+"KDDIDBOLLGGGI.",
+"DDDDIBBBBBBBBI",
+"CCCCAAAAOAAA..",
+"AACCAAAOAOAA..",
+"AACCAAAAAAAA..",
+"CPCAACCCGCCA..",
+"CPCAAAQQQQA...",
+"CPCJAAAAAA....",
+"CPAMJAAAJA....",
+".CAMEJJJEA....",
+".CAMEENEEA....",
+"..AMENNNEA....",
+"..OMEENEEO...."
+];
+var LEGS = {
+  idle: ["..OFFFFFO......","...FFF.FF.....","...A...A......","...HH..HH.....","...HH..HH....."],
+  run1: ["..OFFFFFO......","...FFF..FF....","..A.....A.....","..HH....HH....","........HH...."],
+  run2: ["..OFFFFFO......","..FF.FF.......","..A...A.......","..HH..HH......","..HH.........."],
+  jump: ["..OFFFFFO......","..FFF...FF....","..A.....A.....",".HH.....HH....",".............."],
+  fall: ["..OFFFFFO......","...FFF.FF.....","..A.....A.....",".HH.....HH....",".............."]
+};
+function buildFrame(legs) {
+  var rows = BODY.concat(LEGS[legs]);
+  var c = document.createElement('canvas');
+  c.width = 14; c.height = 22;
+  var g = c.getContext('2d');
+  for (var y = 0; y < rows.length; y++)
+    for (var x = 0; x < rows[y].length; x++) {
+      var ch = rows[y].charAt(x);
+      if (ch !== '.') { g.fillStyle = PAL[ch]; g.fillRect(x, y, 1, 1); }
+    }
+  return c;
+}
+var SPR = { idle: buildFrame('idle'), run1: buildFrame('run1'), run2: buildFrame('run2'),
+            jump: buildFrame('jump'), fall: buildFrame('fall') };
+var SPR_FLIP = {};
+(function(){ // mirrored copies for facing left
+  for (var k in SPR) {
+    var c = document.createElement('canvas');
+    c.width = SPR[k].width; c.height = SPR[k].height;
+    var g = c.getContext('2d');
+    g.translate(c.width, 0); g.scale(-1, 1);
+    g.drawImage(SPR[k], 0, 0);
+    SPR_FLIP[k] = c;
+  }
+})();
+// small head icon for lives HUD (top 9 rows of idle sprite)
+var HEAD = (function(){
+  var c = document.createElement('canvas');
+  c.width = 14; c.height = 9;
+  var g = c.getContext('2d');
+  for (var y = 0; y < 9; y++)
+    for (var x = 0; x < BODY[y].length; x++) {
+      var ch = BODY[y].charAt(x);
+      if (ch !== '.') { g.fillStyle = PAL[ch]; g.fillRect(x, y, 1, 1); }
+    }
+  return c;
+})();
+
+/* ---------- audio ---------- */
+var AC = null, sndOn = (STORE.getItem('plumbers_sound') !== '0'), musicTimer = null;
+function audio() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) {} }
+  if (AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function beep(freq, dur, type, vol, slide) {
+  var ac = audio(); if (!ac || !sndOn) return;
+  var o = ac.createOscillator(), gn = ac.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (slide) o.frequency.linearRampToValueAtTime(slide, ac.currentTime + dur);
+  gn.gain.setValueAtTime(vol || 0.08, ac.currentTime);
+  gn.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(gn); gn.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+function noise(dur, vol) {
+  var ac = audio(); if (!ac || !sndOn) return;
+  var n = ac.sampleRate * dur, buf = ac.createBuffer(1, n, ac.sampleRate);
+  var d = buf.getChannelData(0);
+  for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+  var src = ac.createBufferSource(), gn = ac.createGain();
+  src.buffer = buf;
+  gn.gain.setValueAtTime(vol || 0.15, ac.currentTime);
+  src.connect(gn); gn.connect(ac.destination);
+  src.start();
+}
+var SFX = {
+  jump: function(){ beep(240, 0.14, 'square', 0.07, 520); },
+  collect: function(){ beep(660, 0.07, 'square', 0.06); setTimeout(function(){ beep(990, 0.09, 'square', 0.06); }, 60); },
+  big: function(){ beep(523, 0.09, 'square', 0.07); setTimeout(function(){ beep(659, 0.09, 'square', 0.07); }, 80); setTimeout(function(){ beep(784, 0.12, 'square', 0.07); }, 160); },
+  hurt: function(){ beep(300, 0.25, 'sawtooth', 0.09, 90); },
+  die: function(){ beep(400, 0.15, 'square', 0.08, 200); setTimeout(function(){ beep(200, 0.4, 'square', 0.08, 60); }, 150); },
+  explode: function(){ noise(0.35, 0.22); beep(90, 0.3, 'sawtooth', 0.1, 40); },
+  splash: function(){ noise(0.18, 0.1); beep(500, 0.1, 'sine', 0.05, 200); },
+  jet: function(){ noise(0.12, 0.05); },
+  click: function(){ beep(880, 0.05, 'square', 0.05); },
+  win: function(){ var n = [523,659,784,1047]; n.forEach(function(f, i){ setTimeout(function(){ beep(f, 0.15, 'square', 0.07); }, i * 110); }); },
+  gameover: function(){ var n = [392,330,262,196]; n.forEach(function(f, i){ setTimeout(function(){ beep(f, 0.22, 'triangle', 0.08); }, i * 180); }); },
+  unlock: function(){ beep(700, 0.08, 'square', 0.06); setTimeout(function(){ beep(1050, 0.12, 'square', 0.06); }, 90); }
+};
+/* simple chiptune loop: bass + lead, per-theme tempo */
+var MELODY = [
+  // lead (step, note or 0)
+  [0,12,7,12,0,10,7,10,0,12,7,12,9,7,5,7, 0,12,7,12,0,10,7,10,0,5,7,9,10,9,7,5],
+  [0,7,12,7,0,7,10,7,0,5,10,5,0,7,12,7, 0,7,12,7,0,7,10,7,3,5,7,10,12,10,7,3],
+  [0,4,7,4,0,4,9,4,0,2,7,2,0,4,9,4, 0,5,9,5,0,5,10,5,0,4,9,4,2,4,5,7],
+  [0,12,10,7,10,12,0,7,5,7,10,12,10,7,5,3, 0,12,10,7,10,12,0,7,14,12,10,7,10,12,14,15]
+];
+var BASSLINE = [
+  [0,0,7,0,5,0,7,0, 0,0,7,0,5,0,7,0, 3,0,10,0,8,0,10,0, 3,0,10,0,8,0,10,0],
+  [0,0,7,0,5,0,7,0, 0,0,7,0,5,0,7,0, 8,0,3,0,8,0,3,0, 10,0,3,0,10,0,3,0],
+  [0,0,5,0,3,0,5,0, 0,0,5,0,3,0,5,0, 0,0,5,0,3,0,5,0, 2,0,7,0,2,0,7,0],
+  [0,0,7,0,7,0,5,0, 3,0,5,0,7,0,8,0, 0,0,7,0,7,0,5,0, 3,0,5,0,8,0,10,0]
+];
+var NOTE_BASE = 110; // A2
+function nf(n) { return NOTE_BASE * Math.pow(2, n / 12); }
+var musicStep = 0, musicNext = 0, musicTheme = 0;
+function musicTick() {
+  if (!AC || !sndOn) return;
+  var stepDur = 0.14 + (musicTheme % 2) * 0.02;
+  while (musicNext < AC.currentTime + 0.25) {
+    var t = Math.max(musicNext, AC.currentTime);
+    var li = MELODY[musicTheme][musicStep % 32], bi = BASSLINE[musicTheme][musicStep % 32];
+    if (li > 0) playNote(nf(li + (musicTheme >= 2 ? 12 : 12) - 5), t, stepDur * 0.9, 'square', 0.025);
+    if (bi > 0) playNote(nf(bi - 12), t, stepDur * 1.6, 'triangle', 0.05);
+    musicNext += stepDur;
+    musicStep++;
+  }
+}
+function playNote(f, t, d, type, vol) {
+  var o = AC.createOscillator(), gn = AC.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, t);
+  gn.gain.setValueAtTime(vol, t);
+  gn.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(gn); gn.connect(AC.destination);
+  o.start(t); o.stop(t + d + 0.02);
+}
+function startMusic(theme) {
+  musicTheme = theme % MELODY.length;
+  audio();
+  if (!musicTimer) musicTimer = setInterval(musicTick, 120);
+  if (AC) { musicNext = AC.currentTime + 0.1; musicStep = 0; }
+}
+
+/* ---------- input ---------- */
+var keys = {}, jumpPressed = false, jumpBuffered = 0;
+var touchState = { left: false, right: false, jump: false };
+window.addEventListener('keydown', function(e) {
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown',' '].indexOf(e.key) >= 0) e.preventDefault();
+  if (e.code === 'KeyF') { toggleFS(); return; }
+  if (!keys[e.code] && (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW' || e.code === 'KeyZ')) jumpPress();
+  keys[e.code] = true;
+  audio();
+  onKey(e.code);
+});
+window.addEventListener('keyup', function(e) { keys[e.code] = false; });
+function jumpPress() { jumpBuffered = 8; }
+function bindBtn(id, down, up) {
+  var el = document.getElementById(id);
+  var on = function(e) { e.preventDefault(); el.classList.add('on'); audio(); down(); };
+  var off = function(e) { e.preventDefault(); el.classList.remove('on'); up(); };
+  el.addEventListener('pointerdown', on);
+  el.addEventListener('pointerup', off);
+  el.addEventListener('pointerleave', off);
+  el.addEventListener('pointercancel', off);
+}
+bindBtn('btnL', function(){ touchState.left = true; }, function(){ touchState.left = false; });
+bindBtn('btnR', function(){ touchState.right = true; }, function(){ touchState.right = false; });
+bindBtn('btnJ', function(){ touchState.jump = true; jumpPress(); }, function(){ touchState.jump = false; });
+bindBtn('btnPause', function(){ if (G.state === 'play') pauseGame(); }, function(){});
+// canvas taps act as confirm/advance on non-play screens
+cv.addEventListener('pointerdown', function(e) {
+  audio();
+  var r = cv.getBoundingClientRect();
+  var x = (e.clientX - r.left) / r.width * VW, y = (e.clientY - r.top) / r.height * VH;
+  onTap(x, y);
+  if (G.state !== 'play') { jumpPress(); }
+});
+function inputLeft()  { return keys['ArrowLeft'] || keys['KeyA'] || touchState.left; }
+function inputRight() { return keys['ArrowRight'] || keys['KeyD'] || touchState.right; }
+function inputJumpHeld() { return keys['Space'] || keys['ArrowUp'] || keys['KeyW'] || keys['KeyZ'] || touchState.jump; }
+</script>

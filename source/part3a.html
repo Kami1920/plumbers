@@ -1,0 +1,517 @@
+<script>
+/* ============================================================
+   PART 3a: level engine - map, entities, physics, hazards
+   ============================================================ */
+var T_EMPTY=0, T_SOLID=1, T_PIPE=2, T_BROKEN=3, T_LEAK=4, T_BOOM=5, T_JET=6, T_FLAME=7, T_CURR=8, T_GRATE=9;
+var SOLID_KINDS = [T_SOLID, T_PIPE, T_BROKEN, T_LEAK, T_BOOM, T_JET, T_FLAME];
+
+function G0() {}
+var G = {
+  state: 'menu', menuSel: 0, levelSel: 0, selCooldown: 0,
+  lvlIndex: 0, map: null, W: 0, H: 18, tiles: null, ents: [], items: [], parts: [],
+  player: null, cam: 0, camShake: 0,
+  score: 0, lives: 3, levelStartScore: 0, target: 0, totalItems: 0, gotItems: 0,
+  high: parseInt(STORE.getItem('plumbers_high') || '0', 10),
+  unlocked: parseInt(STORE.getItem('plumbers_unlocked') || '1', 10),
+  best: JSON.parse(STORE.getItem('plumbers_best') || '{}'),
+  frame: 0, completeTimer: 0, deathTimer: 0, pauseSel: 0, goalSpin: 0,
+  warp: null
+};
+
+/* ---------- level builder ---------- */
+function LevelBuilder(w) {
+  var rows = [];
+  for (var y = 0; y < 18; y++) rows.push(new Array(w).fill('.'));
+  var b = {
+    w: w,
+    put: function(x, y, ch) { if (x >= 0 && x < w && y >= 0 && y < 18) rows[y][x] = ch; return b; },
+    rect: function(x0, y0, x1, y1, ch) {
+      for (var y = y0; y <= y1; y++) for (var x = x0; x <= x1; x++) b.put(x, y, ch);
+      return b;
+    },
+    ground: function(x0, x1) { return b.rect(x0, 16, x1, 17, '#'); },
+    pipeV: function(x, y0, y1) { return b.rect(x, y0, x, y1, 'P'); },
+    pipeH: function(x0, x1, y) { return b.rect(x0, y, x1, y, 'P'); },
+    row: function(x0, x1, y, ch) { return b.rect(x0, y, x1, y, ch); },
+    grid: function() { return rows.map(function(r) { return r.join(''); }); }
+  };
+  return b;
+}
+
+/* ---------- parse a level ---------- */
+function loadLevel(idx) {
+  var def = LEVELS[idx];
+  var b = LevelBuilder(def.w);
+  def.build(b);
+  var rows = b.grid();
+  var W = def.w, H = 18;
+  G.tiles = [];
+  G.ents = []; G.items = []; G.parts = [];
+  G.W = W; G.H = H; G.lvlIndex = idx;
+  G.target = def.target; G.totalItems = 0; G.gotItems = 0;
+  G.levelStartScore = G.score;
+  G.goalSpin = 0; G.camShake = 0; G.completeTimer = 0; G.deathTimer = 0;
+  var start = { x: 2 * TILE, y: 10 * TILE };
+  var jetSeq = 0, seqBase = 0;
+  // pass 1: tile codes first (entities need solidity when they are created)
+  for (var y = 0; y < H; y++) {
+    var rowArr = [];
+    for (var x = 0; x < W; x++) {
+      var ch = rows[y].charAt(x), code = T_EMPTY;
+      switch (ch) {
+        case '#': code = T_SOLID; break;
+        case 'P': code = T_PIPE; break;
+        case 'B': code = T_BROKEN; break;
+        case 'L': code = T_LEAK; break;
+        case 'X': code = T_BOOM; break;
+        case '^': case 'v': case '<': case '>': code = T_JET; break;
+        case 'f': case 'F': code = T_FLAME; break;
+        case '~': case 'u': code = T_CURR; break;
+        case '%': code = T_GRATE; break;
+      }
+      rowArr.push(code);
+    }
+    G.tiles.push(rowArr);
+  }
+  // pass 2: entities & items
+  for (var y2 = 0; y2 < H; y2++) {
+    for (var x2 = 0; x2 < W; x2++) {
+      var ch2 = rows[y2].charAt(x2);
+      var wx = x2 * TILE, wy = y2 * TILE;
+      switch (ch2) {
+        case 'X': G.ents.push(makeBoom(x2, y2)); break;
+        case '^': case 'v': case '<': case '>':
+          G.ents.push(makeJet(x2, y2, ch2, (jetSeq++) % 3)); break;
+        case 'f': case 'F':
+          G.ents.push(makeFlame(x2, y2, ch2 === 'f' ? -1 : 1, (jetSeq++) % 2)); break;
+        case '~': G.ents.push(makeCurrent(x2, y2, 1)); break;
+        case 'u': G.ents.push(makeCurrent(x2, y2, -1)); break;
+        case 'C': G.ents.push(makeCollapse(x2, y2)); break;
+        case 'U': G.ents.push(makePump(x2, y2, 's')); break;
+        case 'M': G.ents.push(makePump(x2, y2, 'h')); break;
+        case 'N': G.ents.push(makePump(x2, y2, 'v')); break;
+        case 'G': G.ents.push(makeGoal(x2, y2)); break;
+        case 'S': start = { x: x2 * TILE, y: y2 * TILE }; break;
+        default:
+          if (ITEM_CH[ch2]) {
+            G.items.push(makeItem(x2, y2, ITEM_CH[ch2]));
+            G.totalItems++;
+          }
+      }
+    }
+  }
+  // eject items trapped inside solids
+  for (var i = 0; i < G.items.length; i++) {
+    var it = G.items[i], tx = Math.floor(it.x / TILE);
+    var ty = Math.floor(it.y / TILE);
+    while (ty > 0 && isKind(tx, ty, SOLID_KINDS)) ty--;
+    it.y = ty * TILE + 2;
+    it.homeY = it.y;
+  }
+  G.player = makePlayer(start.x, start.y);
+  G.cam = 0;
+  // static tile art to offscreen canvas
+  renderStaticTiles(idx);
+  startMusic(idx);
+}
+
+/* ---------- tile solidity (with exploding-pipe state) ---------- */
+function tileAt(tx, ty) {
+  if (ty < 0) return T_EMPTY;
+  if (tx < 0 || tx >= G.W) return T_SOLID; // side walls
+  if (ty >= G.H) return T_EMPTY;
+  return G.tiles[ty][tx];
+}
+function boomOpen(tx, ty) {
+  for (var i = 0; i < G.ents.length; i++) {
+    var e = G.ents[i];
+    if (e.kind === 'boom' && e.tx === tx && e.ty === ty) return e.phase === 'broken';
+  }
+  return false;
+}
+function isSolid(tx, ty) {
+  var t = tileAt(tx, ty);
+  if (t === T_BOOM && boomOpen(tx, ty)) return false;
+  return SOLID_KINDS.indexOf(t) >= 0;
+}
+function isKind(tx, ty, kinds) { return kinds.indexOf(tileAt(tx, ty)) >= 0; }
+function pipeMask(tx, ty) {
+  function fam(t) { return t === T_PIPE || t === T_BROKEN || t === T_LEAK || t === T_BOOM || t === T_JET || t === T_FLAME; }
+  var m = 0;
+  if (fam(tileAt(tx, ty - 1))) m |= 1;
+  if (fam(tileAt(tx, ty + 1))) m |= 2;
+  if (fam(tileAt(tx - 1, ty))) m |= 4;
+  if (fam(tileAt(tx + 1, ty))) m |= 8;
+  return m;
+}
+
+/* ---------- static tile rendering ---------- */
+var staticCanvas = null;
+function renderStaticTiles(idx) {
+  var th = THEMES[idx];
+  staticCanvas = mkCanvas(G.W * TILE, G.H * TILE);
+  var g = staticCanvas.getContext('2d');
+  for (var y = 0; y < G.H; y++)
+    for (var x = 0; x < G.W; x++) {
+      var t = G.tiles[y][x], px = x * TILE, py = y * TILE;
+      if (t === T_SOLID) drawBlock(g, px, py, th);
+      else if (t === T_GRATE) drawGrate(g, px, py, th);
+      else if (t === T_PIPE) drawPipeTile(g, px, py, pipeMask(x, y), th, (x + y) % 4 === 2);
+      else if (t === T_BROKEN) drawBrokenPipe(g, px, py, pipeMask(x, y), th);
+      else if (t === T_LEAK) drawPipeTile(g, px, py, pipeMask(x, y), th, true);
+      else if (t === T_BOOM) drawPipeTile(g, px, py, pipeMask(x, y), th, false);
+      else if (t === T_JET) drawNozzle(g, px, py, th, x, y);
+      else if (t === T_FLAME) drawPipeTile(g, px, py, pipeMask(x, y), th, false);
+    }
+}
+
+/* ---------- entities ---------- */
+function makePlayer(x, y) {
+  return {
+    x: x, y: y - 44 + TILE, w: 18, h: 40, vx: 0, vy: 0,
+    spawnX: x, spawnY: y - 44 + TILE,
+    onGround: false, facing: 1, coyote: 0, invuln: 0,
+    standing: null, anim: 0, animFrame: 'idle', dead: false
+  };
+}
+function makeItem(x, y, type) {
+  return { kind: 'item', x: x * TILE + 2, y: y * TILE + 2, w: 12, h: 12, type: type,
+           taken: false, bob: (x * 13 + y * 7) % 60 };
+}
+function makePump(tx, ty, mode) {
+  var x = tx * TILE - (48 - TILE) / 2, y = ty * TILE + 4;
+  var p = { kind: 'pump', x: x, y: y, w: 48, h: 22, mode: mode, baseX: x, baseY: y,
+            range: 0, phase: Math.random() * 6.28, dx: 0, dy: 0, vx: 0 };
+  // auto range: scan for obstacles
+  if (mode === 'h') {
+    var r = 0;
+    while (r < 6 && !isSolid(tx + 1 + r + 1, ty) && !isSolid(tx + 1 + r + 1, ty + 1)) r++;
+    var r2 = 0;
+    while (r2 < 6 && !isSolid(tx - 1 - r2 - 1, ty) && !isSolid(tx - 1 - r2 - 1, ty + 1)) r2++;
+    p.range = Math.min(r, r2, 3) * TILE;
+    p.speed = 0.6;
+  } else if (mode === 'v') {
+    var rv = 0;
+    while (rv < 6 && !isSolid(tx, ty - 1 - rv - 1) && !isSolid(tx + 2, ty - 1 - rv - 1)) rv++;
+    var rv2 = 0;
+    while (rv2 < 6 && !isSolid(tx, ty + 2 + rv2) && !isSolid(tx + 2, ty + 2 + rv2)) rv2++;
+    p.range = Math.min(rv, rv2, 4) * TILE;
+    p.speed = 0.5;
+  }
+  return p;
+}
+function makeCollapse(tx, ty) {
+  return { kind: 'collapse', x: tx * TILE, y: ty * TILE, w: TILE, h: 8, dx: 0, dy: 0,
+           state: 'idle', timer: 0, fall: 0 };
+}
+function makeJet(tx, ty, dirCh, seq) {
+  var dir = { '^': [0, -1], 'v': [0, 1], '<': [-1, 0], '>': [1, 0] }[dirCh];
+  return { kind: 'jet', tx: tx, ty: ty, dx: dir[0], dy: dir[1], seq: seq,
+           active: false, warn: false, cycle: 0 };
+}
+function makeFlame(tx, ty, dy, seq) {
+  return { kind: 'flame', tx: tx, ty: ty, dy: dy, seq: seq, active: false, warn: false, cycle: 0 };
+}
+function makeBoom(tx, ty) {
+  return { kind: 'boom', tx: tx, ty: ty, phase: 'idle', cycle: (tx * 37) % 120, fx: 0 };
+}
+function makeCurrent(tx, ty, dir) {
+  return { kind: 'current', x: tx * TILE, y: ty * TILE, w: TILE, h: TILE, dir: dir };
+}
+function makeGoal(tx, ty) {
+  return { kind: 'goal', x: tx * TILE - 8, y: ty * TILE - 8, w: 32, h: 40,
+           tx: tx, ty: ty, done: false };
+}
+
+/* particles */
+function spawnPart(x, y, vx, vy, life, col, size, grav) {
+  G.parts.push({ x: x, y: y, vx: vx, vy: vy, life: life, max: life, col: col, size: size || 2, grav: grav === undefined ? 0.12 : grav });
+}
+function burst(x, y, n, col, spd) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * 6.28, s = (0.5 + Math.random()) * (spd || 2);
+    spawnPart(x, y, Math.cos(a) * s, Math.sin(a) * s - 1, 20 + Math.random() * 15, col, 2, 0.1);
+  }
+}
+
+/* ---------- hazard / platform entity updates ---------- */
+function updateEnts() {
+  for (var i = 0; i < G.ents.length; i++) {
+    var e = G.ents[i];
+    if (e.kind === 'jet') {
+      var c = (G.frame + e.seq * 55) % 200;
+      e.active = c >= 30 && c < 130;
+      e.warn = c < 30;
+      if (e.active && G.frame % 9 === 0) SFX.jet();
+    } else if (e.kind === 'flame') {
+      var fc = (G.frame + e.seq * 40) % 190;
+      e.active = fc >= 25 && fc < 115;
+      e.warn = fc < 25;
+    } else if (e.kind === 'boom') {
+      e.cycle++;
+      var ph = e.cycle % 380;
+      if (ph < 150) e.phase = 'idle';
+      else if (ph < 215) e.phase = 'warn';
+      else if (ph < 245) {
+        if (e.phase !== 'boom') {
+          e.phase = 'boom';
+          e.fx = 0;
+          var cx = e.tx * TILE + 8, cy = e.ty * TILE + 8;
+          burst(cx, cy, 18, '#ffdc60', 3);
+          burst(cx, cy, 12, '#ff7a30', 2.4);
+          burst(cx, cy, 8, '#ffffff', 3.5);
+          SFX.explode();
+          G.camShake = 8;
+        }
+        e.fx++;
+      } else if (ph < 360) { if (e.phase !== 'broken') { e.phase = 'broken'; burst(e.tx * TILE + 8, e.ty * TILE + 8, 6, '#999', 1.5); } }
+      else { e.phase = 'idle'; }
+    } else if (e.kind === 'collapse') {
+      if (e.state === 'shake') {
+        e.timer--;
+        if (e.timer <= 0) { e.state = 'fall'; e.fall = 0; }
+      } else if (e.state === 'fall') {
+        var oy = e.y;
+        e.fall += 0.35;
+        e.y += e.fall;
+        e.dy = e.y - oy; e.dx = 0;
+        if (e.y > G.H * TILE + 40) { e.state = 'gone'; e.timer = 200; }
+      } else if (e.state === 'gone') {
+        e.timer--;
+        if (e.timer <= 0) { e.state = 'idle'; e.y = e.homeY; e.fall = 0; e.dx = 0; e.dy = 0; }
+      }
+    } else if (e.kind === 'pump') {
+      var px = e.x, py = e.y;
+      if (e.mode === 'h') { e.x = e.baseX + Math.sin(G.frame * 0.014 * e.speed * 1.6 + e.phase) * e.range; }
+      else if (e.mode === 'v') { e.y = e.baseY + Math.sin(G.frame * 0.014 * e.speed * 1.6 + e.phase) * e.range; }
+      e.dx = e.x - px; e.dy = e.y - py;
+    }
+  }
+}
+function rectHit(ax, ay, aw, ah, bx, by, bw, bh) {
+  return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+}
+/* hazard damage check against player */
+function hazardHit(pl) {
+  if (pl.invuln > 0) return false;
+  for (var i = 0; i < G.ents.length; i++) {
+    var e = G.ents[i], hx, hy, hw, hh;
+    if (e.kind === 'jet' && e.active) {
+      var len = TILE * 3.5, wdt = 10;
+      if (e.dy === -1) { hx = e.tx * TILE + 3; hy = e.ty * TILE - len; hw = wdt; hh = len; }
+      else if (e.dy === 1) { hx = e.tx * TILE + 3; hy = e.ty * TILE + TILE; hw = wdt; hh = len; }
+      else if (e.dx === -1) { hx = e.tx * TILE - len; hy = e.ty * TILE + 3; hw = len; hh = wdt; }
+      else { hx = e.tx * TILE + TILE; hy = e.ty * TILE + 3; hw = len; hh = wdt; }
+      if (rectHit(pl.x, pl.y, pl.w, pl.h, hx, hy, hw, hh)) return true;
+    } else if (e.kind === 'flame' && e.active) {
+      var fl = TILE * 2.4;
+      hx = e.tx * TILE + 3; hw = 10;
+      if (e.dy === 1) { hy = e.ty * TILE + TILE; hh = fl; } else { hy = e.ty * TILE - fl; hh = fl; }
+      if (rectHit(pl.x, pl.y, pl.w, pl.h, hx, hy, hw, hh)) return true;
+    } else if (e.kind === 'boom' && e.phase === 'boom') {
+      var bx = e.tx * TILE + 8, by = e.ty * TILE + 8;
+      var dx = (pl.x + pl.w / 2) - bx, dyy = (pl.y + pl.h / 2) - by;
+      // elliptical blast: wide and flat, so standing on top of the run is safe
+      if ((dx * dx) / (44 * 44) + (dyy * dyy) / (26 * 26) < 1) return true;
+    }
+  }
+  return false;
+}
+
+/* ---------- player physics ---------- */
+function updatePlayer() {
+  var pl = G.player;
+  if (pl.dead) {
+    pl.vy += 0.3; pl.y += pl.vy; pl.x += pl.vx;
+    return;
+  }
+  // ride platform
+  if (pl.standing) {
+    var st = pl.standing;
+    if (st.kind === 'pump' || st.kind === 'collapse') {
+      if (st.state === 'fall' || st.state === 'gone') pl.standing = null;
+      else {
+        pl.x += st.dx || 0; pl.y += st.dy || 0;
+      }
+    }
+    // still overlapping?
+    if (pl.standing && (pl.x + pl.w < st.x || pl.x > st.x + st.w || Math.abs((pl.y + pl.h) - st.y) > 6)) pl.standing = null;
+  }
+  var L = inputLeft(), R = inputRight();
+  var acc = 0.4, maxV = 2.4;
+  if (L && !R) { pl.vx -= acc; pl.facing = -1; }
+  else if (R && !L) { pl.vx += acc; pl.facing = 1; }
+  else pl.vx *= pl.onGround ? 0.78 : 0.92;
+  if (pl.vx > maxV) pl.vx = maxV;
+  if (pl.vx < -maxV) pl.vx = -maxV;
+  if (Math.abs(pl.vx) < 0.05) pl.vx = 0;
+
+  // currents push
+  for (var i = 0; i < G.ents.length; i++) {
+    var e = G.ents[i];
+    if (e.kind === 'current' &&
+        rectHit(pl.x, pl.y + pl.h / 2, pl.w, pl.h / 2, e.x, e.y, e.w, e.h)) {
+      pl.vx += e.dir * 0.1;
+      if (pl.vx > 2.8) pl.vx = 2.8;
+      if (pl.vx < -2.8) pl.vx = -2.8;
+      if (!pl._inWater) { SFX.splash(); pl._inWater = true; }
+      if (G.frame % 5 === 0) spawnPart(pl.x + Math.random() * pl.w, pl.y + pl.h, e.dir * 0.6, -0.8, 22, '#bfe8ff', 2, 0.06);
+    }
+  }
+  if (pl._inWater) {
+    var stillIn = false;
+    for (var wi = 0; wi < G.ents.length; wi++) {
+      var we = G.ents[wi];
+      if (we.kind === 'current' && rectHit(pl.x, pl.y + pl.h / 2, pl.w, pl.h / 2, we.x, we.y, we.w, we.h)) { stillIn = true; break; }
+    }
+    if (!stillIn) pl._inWater = false;
+  }
+
+  // jump
+  if (pl.onGround) pl.coyote = 7; else if (pl.coyote > 0) pl.coyote--;
+  if (jumpBuffered > 0) {
+    jumpBuffered--;
+    if (pl.coyote > 0) {
+      pl.vy = -7.1; pl.onGround = false; pl.coyote = 0; jumpBuffered = 0;
+      pl.standing = null;
+      SFX.jump();
+      burst(pl.x + pl.w / 2, pl.y + pl.h, 4, '#ddd', 1);
+    }
+  }
+  if (!inputJumpHeld() && pl.vy < -4.4) pl.vy = -4.4; // variable jump: taps give a short hop
+  pl.vy += 0.38;
+  if (pl.vy > 7.5) pl.vy = 7.5;
+
+  // horizontal move + collide
+  pl.x += pl.vx;
+  var tx, ty;
+  if (pl.vx > 0) {
+    tx = Math.floor((pl.x + pl.w) / TILE);
+    if (colV(tx, pl)) pl.x = tx * TILE - pl.w - 0.01, pl.vx = 0;
+  } else if (pl.vx < 0) {
+    tx = Math.floor(pl.x / TILE);
+    if (colV(tx, pl)) pl.x = (tx + 1) * TILE + 0.01, pl.vx = 0;
+  }
+  if (pl.x < 0) { pl.x = 0; pl.vx = 0; }
+  if (pl.x + pl.w > G.W * TILE) { pl.x = G.W * TILE - pl.w; pl.vx = 0; }
+
+  // vertical move + collide
+  var prevBottom = pl.y + pl.h;
+  pl.y += pl.vy;
+  pl.onGround = false;
+  if (pl.vy >= 0) {
+    ty = Math.floor((pl.y + pl.h) / TILE);
+    if (solidRow(ty, pl)) { pl.y = ty * TILE - pl.h; pl.vy = 0; pl.onGround = true; pl.standing = null; }
+    else {
+      // one-way platforms
+      ty = Math.floor(prevBottom / TILE + 0.001);
+      var land = oneWayUnder(pl, prevBottom, ty);
+      if (land) {
+        pl.y = land.y - pl.h; pl.vy = 0; pl.onGround = true; pl.standing = land.e || null;
+        if (land.e && land.e.kind === 'collapse' && land.e.state === 'idle') { land.e.state = 'shake'; land.e.timer = 32; land.e.homeY = land.e.y; SFX.click(); }
+      }
+    }
+  } else {
+    ty = Math.floor(pl.y / TILE);
+    if (solidRow(ty, pl, true)) { pl.y = (ty + 1) * TILE; pl.vy = 0; }
+  }
+
+  if (pl.invuln > 0) pl.invuln--;
+
+  // hazards
+  if (hazardHit(pl)) killPlayer();
+  // pit
+  if (pl.y > G.H * TILE + 30) killPlayer(true);
+  // goal
+  for (var gi = 0; gi < G.ents.length; gi++) {
+    var go = G.ents[gi];
+    if (go.kind === 'goal' && !go.done &&
+        rectHit(pl.x, pl.y, pl.w, pl.h, go.x, go.y, go.w, go.h)) {
+      go.done = true;
+      completeLevel();
+    }
+  }
+  // collect items
+  for (var ii = 0; ii < G.items.length; ii++) {
+    var it = G.items[ii];
+    if (!it.taken && rectHit(pl.x, pl.y, pl.w, pl.h, it.x - 2, it.y - 2, it.w + 4, it.h + 4)) {
+      it.taken = true;
+      G.gotItems++;
+      var info = ITEM_ART[it.type];
+      addScore(info.pts);
+      SFX.collect();
+      burst(it.x + 6, it.y + 6, 8, '#ffe98a', 1.6);
+      if (it.type === 'toolbox') { if (G.lives < 5) G.lives++; SFX.big(); }
+    }
+  }
+  // animation state
+  if (!pl.onGround) pl.animFrame = pl.vy < 0 ? 'jump' : 'fall';
+  else if (Math.abs(pl.vx) > 0.3) {
+    pl.anim += Math.abs(pl.vx) * 0.13;
+    pl.animFrame = (Math.floor(pl.anim) % 2) ? 'run1' : 'run2';
+  } else { pl.animFrame = 'idle'; pl.anim = 0; }
+}
+function colV(tx, pl) {
+  var y0 = Math.floor(pl.y / TILE), y1 = Math.floor((pl.y + pl.h - 1) / TILE);
+  for (var y = y0; y <= y1; y++) if (isSolid(tx, y)) return true;
+  return false;
+}
+function solidRow(ty, pl, up) {
+  var x0 = Math.floor(pl.x / TILE), x1 = Math.floor((pl.x + pl.w - 1) / TILE);
+  for (var x = x0; x <= x1; x++) {
+    if (up ? isSolid(x, ty) : isSolid(x, ty)) return true;
+  }
+  return false;
+}
+function oneWayUnder(pl, prevBottom, startTy) {
+  var x0 = Math.floor(pl.x / TILE), x1 = Math.floor((pl.x + pl.w - 1) / TILE);
+  for (var ty = startTy; ty <= startTy + 1 && ty < G.H; ty++) {
+    var top = ty * TILE;
+    if (prevBottom <= top + 2 && pl.y + pl.h >= top) {
+      for (var x = x0; x <= x1; x++) {
+        var t = tileAt(x, ty);
+        if (t === T_GRATE) return { y: top };
+        if (t === T_EMPTY) {
+          // entity platforms at this tile?
+          var px = x * TILE;
+          for (var i = 0; i < G.ents.length; i++) {
+            var e = G.ents[i];
+            if ((e.kind === 'pump') && e.x <= pl.x + pl.w - 2 && e.x + e.w >= pl.x + 2 &&
+                Math.abs(e.y - top) < 10) return { y: e.y, e: e };
+            if (e.kind === 'collapse' && e.state !== 'gone' && e.state !== 'fall' &&
+                e.x <= pl.x + pl.w - 2 && e.x + e.w >= pl.x + 2 &&
+                Math.abs(e.y - top) < 10) return { y: e.y, e: e };
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+function killPlayer(silent) {
+  var pl = G.player;
+  if (pl.dead) return;
+  pl.dead = true;
+  pl.vy = -6; pl.vx = 0;
+  G.deathTimer = 110;
+  G.lives--;
+  if (!silent) { SFX.die(); burst(pl.x + pl.w / 2, pl.y + pl.h / 2, 14, '#ffb0b0', 2.5); }
+  else SFX.splash();
+}
+function addScore(n) {
+  G.score += n;
+  if (G.score > G.high) {
+    G.high = G.score;
+    STORE.setItem('plumbers_high', String(G.high));
+  }
+}
+function completeLevel() {
+  G.completeTimer = 100;
+  SFX.win();
+  G.goalSpin = 0.001;
+  var pl = G.player;
+  pl.vx = 0;
+  for (var i = 0; i < 30; i++)
+    spawnPart(G.player.x + Math.random() * 20 - 10, G.player.y - Math.random() * 30, (Math.random() - 0.5) * 3, -Math.random() * 3, 40, ['#ffe066','#7ee060','#7ad0ff','#ff8ab0'][i % 4], 2, 0.08);
+}
+</script>

@@ -1,0 +1,480 @@
+<script>
+/* ============================================================
+   PART 4: screens, state machine, main loop
+   ============================================================ */
+var BTN = []; // per-frame clickable buttons {x,y,w,h,id}
+function setState(s) {
+  G.state = s;
+  document.getElementById('touch').style.display = (s === 'play' && IS_TOUCH) ? 'block' : 'none';
+  BTN = [];
+}
+function pauseGame() {
+  if (G.state === 'play') { G.pauseSel = 0; setState('pause'); SFX.click(); }
+}
+function resumeGame() { setState('play'); SFX.click(); }
+function startRun(idx) {
+  G.score = 0; G.lives = 3;
+  loadLevel(idx);
+  setState('play');
+}
+function nextLevel() {
+  if (G.lvlIndex + 1 < LEVELS.length) {
+    loadLevel(G.lvlIndex + 1);
+    setState('play');
+  } else {
+    setState('victory');
+    SFX.win();
+  }
+}
+function finishLevel() {
+  var idx = G.lvlIndex;
+  var lvlScore = G.score - G.levelStartScore;
+  var targetMet = lvlScore >= G.target;
+  var allItems = G.gotItems >= G.totalItems;
+  var stars = 1 + (targetMet ? 1 : 0) + (allItems ? 1 : 0);
+  G.lastResult = { lvlScore: lvlScore, targetMet: targetMet, allItems: allItems,
+                   stars: stars, bonus: targetMet ? 300 : 0 };
+  if (targetMet) addScore(300);
+  // persistence
+  if (idx + 2 > G.unlocked && idx + 1 < LEVELS.length) {
+    G.unlocked = idx + 2;
+    STORE.setItem('plumbers_unlocked', String(G.unlocked));
+  }
+  var prev = G.best[idx] || { score: 0, stars: 0 };
+  if (lvlScore > prev.score || stars > prev.stars) {
+    G.best[idx] = { score: Math.max(lvlScore, prev.score), stars: Math.max(stars, prev.stars) };
+    STORE.setItem('plumbers_best', JSON.stringify(G.best));
+  }
+  setState('complete');
+}
+
+/* ---------- step (fixed 60fps) ---------- */
+function step() {
+  G.frame++;
+  if (G.selCooldown > 0) G.selCooldown--;
+  if (G.state === 'play') {
+    updateEnts();
+    updatePlayer();
+    updateParticles();
+    // camera
+    var pl = G.player;
+    var target = pl.x + pl.w / 2 - VW * 0.42;
+    target = Math.max(0, Math.min(target, G.W * TILE - VW));
+    G.cam += (target - G.cam) * 0.12;
+    if (G.camShake > 0) G.camShake *= 0.85;
+    // death / completion timers
+    if (pl.dead) {
+      G.deathTimer--;
+      if (G.deathTimer <= 0) {
+        if (G.lives <= 0) { setState('gameover'); SFX.gameover(); }
+        else {
+          pl.dead = false; pl.vx = 0; pl.vy = 0; pl.invuln = 90;
+          pl.x = pl.spawnX; pl.y = pl.spawnY; pl.standing = null;
+          pl._inWater = false;
+        }
+      }
+    }
+    if (G.completeTimer > 0) {
+      G.completeTimer--;
+      pl.vx = 0;
+      if (pl.onGround) pl.vy = 0;
+      if (G.completeTimer <= 0) finishLevel();
+    }
+  } else {
+    updateParticles();
+    if (G.state === 'menu' || G.state === 'victory') G.cam += 0.4;
+  }
+}
+/* ---------- render ---------- */
+function render() {
+  BTN = [];
+  ctx.clearRect(0, 0, VW, VH);
+  switch (G.state) {
+    case 'menu': renderMenu(); break;
+    case 'levelselect': renderSelect(); break;
+    case 'play': renderPlay(); break;
+    case 'pause': renderPlay(); renderPause(); break;
+    case 'complete': renderPlay(); renderComplete(); break;
+    case 'gameover': renderGameOver(); break;
+    case 'victory': renderVictory(); break;
+  }
+  if (LOGO_SRC) {
+    var im = logoImg;
+    if (im && im.complete && im.naturalWidth > 0) {
+      // official logo replaces wordmark on menu/victory screens
+      if (G.state === 'menu' || G.state === 'victory') {
+        var lw = 300, lh = lw * im.naturalHeight / im.naturalWidth;
+        ctx.drawImage(im, (VW - lw) / 2, 34, lw, lh);
+      }
+    }
+  }
+}
+var logoImg = null;
+if (LOGO_SRC) { logoImg = new Image(); logoImg.src = LOGO_SRC; }
+
+/* pixel-art button */
+function button(g, x, y, w, h, label, id, active) {
+  var sel = active;
+  g.fillStyle = sel ? '#2e5c38' : '#16222e';
+  g.fillRect(x, y, w, h);
+  g.fillStyle = sel ? '#7ee060' : '#3a8a5c';
+  g.fillRect(x, y, w, 2); g.fillRect(x, y + h - 2, w, 2);
+  g.fillRect(x, y, 2, h); g.fillRect(x + w - 2, y, 2, h);
+  textCS(g, label, x + w / 2, y + Math.floor(h / 2) - 6, 1, sel ? '#ffe98a' : '#bfe8c8');
+  BTN.push({ x: x, y: y, w: w, h: h, id: id });
+}
+function star(g, x, y, s, filled) {
+  // tiny 4-point star
+  g.fillStyle = filled ? '#ffd23c' : '#3a4450';
+  g.fillRect(x + 2, y, 3, 7 * s / 7);
+  g.fillRect(x, y + 2, 7, 3);
+  g.fillRect(x + 1, y + 1, 5, 5);
+  if (filled) { g.fillStyle = '#fff2b0'; g.fillRect(x + 2, y + 2, 3, 3); }
+}
+
+/* ---------- MENU ---------- */
+function renderMenu() {
+  drawBackground(ctx, 0, G.cam);
+  // ground strip + decorative pipes
+  var gy = VH - 52;
+  ctx.fillStyle = '#24401e'; ctx.fillRect(0, gy, VW, 52);
+  ctx.fillStyle = '#2e5426'; ctx.fillRect(0, gy, VW, 6);
+  for (var x = -20; x < VW + 40; x += 64) {
+    var px = x - (G.cam * 0.6) % 64;
+    ctx.fillStyle = '#1e6e1e'; ctx.fillRect(px, gy - 24, 26, 24);
+    ctx.fillStyle = '#3aa832'; ctx.fillRect(px + 3, gy - 24, 20, 24);
+    ctx.fillStyle = '#7ee060'; ctx.fillRect(px + 5, gy - 24, 4, 24);
+    ctx.fillStyle = '#1e6e1e'; ctx.fillRect(px - 2, gy - 28, 30, 5);
+  }
+  // pumps bobbing
+  ctx.drawImage(PUMP_IMG, 60, gy - 26 + Math.round(Math.sin(G.frame * 0.05) * 2));
+  ctx.drawImage(PUMP_IMG, 370, gy - 26 + Math.round(Math.sin(G.frame * 0.05 + 2) * 2));
+  // character idle
+  ctx.drawImage(SPR.idle, 118, gy - 44 + Math.round(Math.sin(G.frame * 0.08) * 1.5), 28, 44);
+  // logo
+  if (!LOGO_SRC) drawWordmark(ctx, VW / 2, 44);
+  else ctx.fillStyle = '#fff';
+  textCS(ctx, 'A 2D PIPE ADVENTURE', VW / 2, 106, 1, '#d8f8e0');
+  textCS(ctx, 'HIGH SCORE ' + pad(G.high, 6), VW / 2, 124, 1, '#ffd23c');
+  button(ctx, VW / 2 - 66, 150, 132, 20, 'START GAME', 'start', true);
+  button(ctx, VW / 2 - 66, 178, 132, 20, 'LEVEL SELECT', 'select', false);
+  button(ctx, VW / 2 - 66, 206, 132, 20, 'SOUND: ' + (sndOn ? 'ON' : 'OFF'), 'sound', false);
+  textCS(ctx, 'ARROWS MOVE - SPACE JUMP - COLLECT TOOLS', VW / 2, VH - 14, 1, '#9adcf0');
+}
+function drawWordmark(g, cx, y) {
+  // PLUMBERS wordmark with pipe-style frame
+  var scale = 4;
+  var w = textW('PLUMBERS', scale);
+  var x = Math.round(cx - w / 2);
+  // pipe frame above/below
+  g.fillStyle = '#1e6e1e'; g.fillRect(x - 18, y - 8, w + 36, 6);
+  g.fillRect(x - 18, y + 7 * scale + 2, w + 36, 6);
+  g.fillStyle = '#3aa832'; g.fillRect(x - 18, y - 7, w + 36, 3);
+  g.fillRect(x - 18, y + 7 * scale + 3, w + 36, 3);
+  g.fillStyle = '#d62b1e'; g.fillRect(x - 22, y - 12, 8, 16); g.fillRect(x + w + 14, y - 12, 8, 16);
+  g.fillStyle = '#ff7a60'; g.fillRect(x - 21, y - 11, 3, 13); g.fillRect(x + w + 15, y - 11, 3, 13);
+  // letters with drop shadow, alternating pipe-green / water-blue
+  var cols = ['#7ee060', '#8fd8f2', '#7ee060', '#8fd8f2', '#7ee060', '#8fd8f2', '#7ee060', '#8fd8f2'];
+  var xx = x;
+  for (var i = 0; i < 8; i++) {
+    var ch = 'PLUMBERS'.charAt(i);
+    drawText(g, ch, xx + scale, y + scale, scale, '#10131a');
+    drawText(g, ch, xx, y, scale, cols[i]);
+    xx += 6 * scale;
+  }
+}
+
+/* ---------- LEVEL SELECT ---------- */
+function wrapName(nm, maxChars) {
+  var words = nm.split(' '), lines = [], cur = '';
+  for (var i = 0; i < words.length; i++) {
+    var t = cur ? cur + ' ' + words[i] : words[i];
+    if (t.length > maxChars && cur) { lines.push(cur); cur = words[i]; }
+    else cur = t;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function renderSelect() {
+  drawBackground(ctx, 0, G.cam * 0.3);
+  textCS(ctx, 'SELECT LEVEL', VW / 2, 22, 2, '#ffffff');
+  var cw = 84, chh = 74, gap = 10;
+  var total = LEVELS.length * cw + (LEVELS.length - 1) * gap;
+  var x0 = (VW - total) / 2, y0 = 70;
+  for (var i = 0; i < LEVELS.length; i++) {
+    var x = x0 + i * (cw + gap);
+    var unlocked = i < G.unlocked;
+    var sel = i === G.levelSel;
+    ctx.fillStyle = sel ? '#1c3a28' : (unlocked ? '#16222e' : '#10161f');
+    ctx.fillRect(x, y0, cw, chh);
+    ctx.fillStyle = sel ? '#7ee060' : (unlocked ? '#3a8a5c' : '#2a3038');
+    ctx.fillRect(x, y0, cw, 2); ctx.fillRect(x, y0 + chh - 2, cw, 2);
+    ctx.fillRect(x, y0, 2, chh); ctx.fillRect(x + cw - 2, y0, 2, chh);
+    if (unlocked) {
+      // mini theme swatch
+      var th = THEMES[i];
+      var gr = ctx.createLinearGradient(0, y0 + 3, 0, y0 + 26);
+      gr.addColorStop(0, th.skyTop); gr.addColorStop(1, th.skyBot);
+      ctx.fillStyle = gr; ctx.fillRect(x + 3, y0 + 3, cw - 6, 24);
+      ctx.fillStyle = th.pipeM; ctx.fillRect(x + 12, y0 + 9, 10, 18);
+      ctx.fillStyle = th.pipeHL; ctx.fillRect(x + 14, y0 + 9, 3, 18);
+      ctx.fillStyle = th.pipeM; ctx.fillRect(x + 30, y0 + 14, 24, 9);
+      textCS(ctx, 'LV' + (i + 1), x + cw / 2, y0 + 32, 1, '#ffd23c');
+      // name wrapped small (2 lines max)
+      var nm = LEVELS[i].name, lines = wrapName(nm, 12);
+      for (var ln = 0; ln < lines.length; ln++)
+        textCS(ctx, lines[ln], x + cw / 2, y0 + 42 + ln * 8 - (lines.length > 1 ? 3 : 0), 1, '#ffffff');
+      var best = G.best[i];
+      for (var s = 0; s < 3; s++) star(ctx, x + cw / 2 - 13 + s * 10, y0 + 55, 1, best && s < best.stars);
+      textCS(ctx, best ? String(best.score) : '----', x + cw / 2, y0 + 64, 1, '#9adcf0');
+      BTN.push({ x: x, y: y0, w: cw, h: chh, id: 'card' + i });
+    } else {
+      // padlock
+      ctx.fillStyle = '#3a4450';
+      ctx.fillRect(x + cw / 2 - 8, y0 + 26, 16, 13);
+      ctx.strokeStyle = '#3a4450'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x + cw / 2, y0 + 26, 6, 3.14, 0); ctx.stroke();
+      textCS(ctx, 'LOCKED', x + cw / 2, y0 + 46, 1, '#5a6570');
+      textCS(ctx, 'LV' + (i + 1), x + cw / 2, y0 + 32, 1, '#3a4450');
+      BTN.push({ x: x, y: y0, w: cw, h: chh, id: 'locked' });
+    }
+  }
+  var info = LEVELS[G.levelSel];
+  textCS(ctx, info ? 'TARGET: ' + info.target + ' PTS' : '', VW / 2, 158, 1, '#ffd23c');
+  button(ctx, VW / 2 - 66, 180, 60, 20, 'PLAY', 'play', true);
+  button(ctx, VW / 2 + 6, 180, 60, 20, 'BACK', 'back', false);
+  textCS(ctx, 'ARROWS TO CHOOSE - ENTER TO PLAY', VW / 2, 212, 1, '#9adcf0');
+}
+
+/* ---------- PLAY ---------- */
+function renderPlay() {
+  var pl = G.player;
+  if (!pl) return;
+  var shx = 0, shy = 0;
+  if (G.camShake > 0.5) {
+    shx = Math.round((Math.random() - 0.5) * G.camShake);
+    shy = Math.round((Math.random() - 0.5) * G.camShake);
+  }
+  drawBackground(ctx, G.lvlIndex, Math.round(G.cam));
+  ctx.save();
+  ctx.translate(-Math.round(G.cam) + shx, shy);
+  // static tiles
+  var cx = Math.round(G.cam);
+  ctx.drawImage(staticCanvas, cx, 0, VW + 32, VH, cx, 0, VW + 32, VH);
+  // entities
+  drawCurrents(ctx);
+  for (var i = 0; i < G.ents.length; i++) {
+    var e = G.ents[i];
+    if (e.kind === 'pump') drawPumpEnt(ctx, e);
+    else if (e.kind === 'collapse') drawCollapse(ctx, e, THEMES[G.lvlIndex]);
+    else if (e.kind === 'jet') drawJet(ctx, e);
+    else if (e.kind === 'flame') drawFlame(ctx, e);
+    else if (e.kind === 'boom') drawBoomOverlay(ctx, e, THEMES[G.lvlIndex]);
+    else if (e.kind === 'goal') drawGoalEnt(ctx, e, THEMES[G.lvlIndex]);
+  }
+  for (var ii = 0; ii < G.items.length; ii++) drawItemEnt(ctx, G.items[ii]);
+  drawPlayer(ctx, pl);
+  drawParticles(ctx);
+  ctx.restore();
+  drawHUD(ctx);
+}
+
+/* ---------- PAUSE ---------- */
+function renderPause() {
+  ctx.fillStyle = 'rgba(6,10,16,0.72)';
+  ctx.fillRect(0, 0, VW, VH);
+  textCS(ctx, 'PAUSED', VW / 2, 84, 2, '#ffffff');
+  button(ctx, VW / 2 - 66, 124, 132, 20, 'RESUME', 'resume', G.pauseSel === 0);
+  button(ctx, VW / 2 - 66, 150, 132, 20, 'RESTART LEVEL', 'restart', G.pauseSel === 1);
+  button(ctx, VW / 2 - 66, 176, 132, 20, 'SOUND: ' + (sndOn ? 'ON' : 'OFF'), 'sound', G.pauseSel === 2);
+  button(ctx, VW / 2 - 66, 202, 132, 20, 'QUIT TO MENU', 'quit', G.pauseSel === 3);
+}
+
+/* ---------- LEVEL COMPLETE ---------- */
+function renderComplete() {
+  ctx.fillStyle = 'rgba(6,10,16,0.72)';
+  ctx.fillRect(0, 0, VW, VH);
+  var r = G.lastResult;
+  textCS(ctx, 'LEVEL COMPLETE!', VW / 2, 46, 2, '#7ee060');
+  textCS(ctx, LEVELS[G.lvlIndex].name, VW / 2, 72, 1, '#9adcf0');
+  for (var s = 0; s < 3; s++) star(ctx, VW / 2 - 26 + s * 20, 86, 2, s < r.stars);
+  drawText(ctx, 'TOOLS COLLECTED', VW / 2 - 120, 114, 1, '#bfe8c8');
+  drawText(ctx, pad(r.lvlScore, 6), VW / 2 + 40, 114, 1, '#ffffff');
+  drawText(ctx, 'TARGET ' + G.target, VW / 2 - 120, 128, 1, '#ffd23c');
+  drawText(ctx, r.targetMet ? 'MET  +300' : 'NOT MET', VW / 2 + 40, 128, 1, r.targetMet ? '#7ee060' : '#ff8070');
+  drawText(ctx, 'TOTAL SCORE', VW / 2 - 120, 146, 1, '#bfe8c8');
+  drawText(ctx, pad(G.score, 6), VW / 2 + 40, 146, 1, '#ffffff');
+  if (G.score >= G.high) textCS(ctx, 'NEW HIGH SCORE!', VW / 2, 162, 1, (Math.floor(G.frame / 15) % 2) ? '#ffd23c' : '#ffffff');
+  else textCS(ctx, 'HIGH SCORE ' + pad(G.high, 6), VW / 2, 162, 1, '#9adcf0');
+  if (r.allItems) textCS(ctx, 'PERFECT FIX! EVERY TOOL FOUND', VW / 2, 176, 1, '#ffe98a');
+  var last = G.lvlIndex + 1 >= LEVELS.length;
+  button(ctx, VW / 2 - 66, 196, 132, 20, last ? 'FINAL RESULTS' : 'NEXT LEVEL', 'next', true);
+  button(ctx, VW / 2 - 66, 222, 62, 18, 'REPLAY', 'replay', false);
+  button(ctx, VW / 2 + 4, 222, 62, 18, 'MENU', 'quit', false);
+}
+
+/* ---------- GAME OVER ---------- */
+function renderGameOver() {
+  drawBackground(ctx, 3, G.cam * 0.2);
+  ctx.fillStyle = 'rgba(10,6,8,0.78)';
+  ctx.fillRect(0, 0, VW, VH);
+  textCS(ctx, 'GAME OVER', VW / 2, 70, 3, '#ff5040');
+  textCS(ctx, 'THE PIPES NEED YOU AGAIN...', VW / 2, 108, 1, '#c8b8b0');
+  drawText(ctx, 'SCORE', VW / 2 - 70, 132, 1, '#bfe8c8');
+  drawText(ctx, pad(G.score, 6), VW / 2 + 14, 132, 1, '#ffffff');
+  drawText(ctx, 'HIGH', VW / 2 - 70, 146, 1, '#bfe8c8');
+  drawText(ctx, pad(G.high, 6), VW / 2 + 14, 146, 1, '#ffd23c');
+  button(ctx, VW / 2 - 66, 174, 132, 20, 'RETRY LEVEL', 'retry', true);
+  button(ctx, VW / 2 - 66, 200, 132, 20, 'MENU', 'quit', false);
+}
+
+/* ---------- VICTORY ---------- */
+function renderVictory() {
+  drawBackground(ctx, 4, G.cam);
+  if (G.frame % 6 === 0)
+    spawnPart(Math.random() * VW, -4, (Math.random() - 0.5) * 1.5, 1 + Math.random(), 90,
+      ['#ffe066', '#7ee060', '#8fd8f2', '#ff8ab0', '#ffd23c'][Math.floor(Math.random() * 5)], 3, 0.02);
+  var gy = VH - 40;
+  ctx.fillStyle = '#38334a'; ctx.fillRect(0, gy, VW, 40);
+  ctx.fillStyle = '#443e58'; ctx.fillRect(0, gy, VW, 6);
+  for (var x = 30; x < VW; x += 90) {
+    ctx.fillStyle = '#6a4a10'; ctx.fillRect(x, gy - 20, 24, 20);
+    ctx.fillStyle = '#a87820'; ctx.fillRect(x + 3, gy - 20, 18, 20);
+    ctx.fillStyle = '#e0b050'; ctx.fillRect(x + 5, gy - 20, 4, 20);
+  }
+  ctx.drawImage(PUMP_IMG, VW / 2 - 90, gy - 24);
+  ctx.drawImage(PUMP_IMG, VW / 2 + 46, gy - 24);
+  ctx.drawImage(SPR.jump, VW / 2 - 14, gy - 44 - Math.abs(Math.sin(G.frame * 0.1)) * 14, 28, 44);
+  if (!LOGO_SRC) drawWordmark(ctx, VW / 2, 30);
+  textCS(ctx, 'ALL LEVELS FIXED!', VW / 2, 96, 2, '#7ee060');
+  textCS(ctx, 'THE BIG PUMP IS WORKING AGAIN', VW / 2, 120, 1, '#ffe0a0');
+  textCS(ctx, 'FINAL SCORE ' + pad(G.score, 6), VW / 2, 140, 1, '#ffffff');
+  textCS(ctx, 'HIGH SCORE ' + pad(G.high, 6), VW / 2, 154, 1, '#ffd23c');
+  button(ctx, VW / 2 - 66, 180, 132, 20, 'BACK TO MENU', 'quit', true);
+}
+
+/* ---------- input routing ---------- */
+function onKey(code) {
+  if (G.selCooldown > 0 && G.state !== 'play') return;
+  function nav(d, max) {
+    G.menuSel = Math.max(0, Math.min(G.menuSel + d, max));
+    SFX.click();
+  }
+  switch (G.state) {
+    case 'menu':
+      if (code === 'ArrowUp' || code === 'KeyW') nav(-1, 2);
+      else if (code === 'ArrowDown' || code === 'KeyS') nav(1, 2);
+      else if (code === 'Enter' || code === 'Space') menuAction(['start', 'select', 'sound'][G.menuSel]);
+      break;
+    case 'levelselect':
+      if (code === 'ArrowLeft' || code === 'KeyA') { G.levelSel = Math.max(0, G.levelSel - 1); SFX.click(); }
+      else if (code === 'ArrowRight' || code === 'KeyD') { G.levelSel = Math.min(G.unlocked - 1, G.levelSel + 1); SFX.click(); }
+      else if (code === 'Enter' || code === 'Space') menuAction('card' + G.levelSel);
+      else if (code === 'Escape') menuAction('back');
+      break;
+    case 'play':
+      if (code === 'Escape' || code === 'KeyP') pauseGame();
+      break;
+    case 'pause':
+      if (code === 'ArrowUp' || code === 'KeyW') { G.pauseSel = Math.max(0, G.pauseSel - 1); SFX.click(); }
+      else if (code === 'ArrowDown' || code === 'KeyS') { G.pauseSel = Math.min(3, G.pauseSel + 1); SFX.click(); }
+      else if (code === 'Enter' || code === 'Space') menuAction(['resume', 'restart', 'sound', 'quit'][G.pauseSel]);
+      else if (code === 'Escape' || code === 'KeyP') resumeGame();
+      break;
+    case 'complete':
+      if (code === 'Enter' || code === 'Space') menuAction('next');
+      break;
+    case 'gameover':
+      if (code === 'Enter' || code === 'Space') menuAction('retry');
+      break;
+    case 'victory':
+      if (code === 'Enter' || code === 'Space') menuAction('quit');
+      break;
+  }
+}
+function menuAction(id) {
+  audio();
+  if (id === 'start') { startRun(0); return; }
+  if (id === 'select') { setState('levelselect'); G.levelSel = 0; SFX.click(); return; }
+  if (id === 'sound') {
+    sndOn = !sndOn;
+    STORE.setItem('plumbers_sound', sndOn ? '1' : '0');
+    SFX.click(); return;
+  }
+  if (id === 'back') { setState('menu'); SFX.click(); return; }
+  if (id && id.slice(0, 4) === 'card') {
+    var idx = parseInt(id.slice(4), 10);
+    if (idx < G.unlocked) { G.levelSel = idx; startRun(idx); }
+    else SFX.click();
+    return;
+  }
+  if (id === 'play') { startRun(G.levelSel); return; }
+  if (id === 'resume') { resumeGame(); return; }
+  if (id === 'restart') { G.lives = 3; G.score = G.levelStartScore; loadLevel(G.lvlIndex); setState('play'); return; }
+  if (id === 'quit') { setState('menu'); SFX.click(); return; }
+  if (id === 'next') { nextLevel(); return; }
+  if (id === 'replay') { G.score = G.levelStartScore; loadLevel(G.lvlIndex); setState('play'); return; }
+  if (id === 'retry') { G.lives = 3; G.score = G.levelStartScore; loadLevel(G.lvlIndex); setState('play'); return; }
+}
+function onTap(x, y) {
+  for (var i = 0; i < BTN.length; i++) {
+    var b = BTN[i];
+    if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+      if (G.state === 'menu') {
+        var ids = ['start', 'select', 'sound'];
+        // which button row?
+        if (y >= 150 && y < 170) menuAction('start');
+        else if (y >= 178 && y < 198) menuAction('select');
+        else if (y >= 206 && y < 226) menuAction('sound');
+      } else if (G.state === 'pause') {
+        if (y >= 124 && y < 144) menuAction('resume');
+        else if (y >= 150 && y < 170) menuAction('restart');
+        else if (y >= 176 && y < 196) menuAction('sound');
+        else if (y >= 202 && y < 222) menuAction('quit');
+      } else {
+        menuAction(b.id);
+      }
+      return;
+    }
+  }
+  if (G.state === 'levelselect' && y > 160) {
+    if (x < VW / 2) menuAction('back'); else menuAction('play');
+  } else if (G.state === 'menu') {
+    menuAction('start');
+  } else if (G.state === 'complete' || G.state === 'gameover' || G.state === 'victory') {
+    // default confirm
+    if (G.state === 'gameover') menuAction('retry');
+    else if (G.state === 'victory') menuAction('quit');
+  }
+}
+
+/* ---------- main loop ---------- */
+var lastT = performance.now(), acc = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  var dt = Math.min(60, now - lastT);
+  lastT = now;
+  acc += dt;
+  while (acc >= 16.666) { step(); acc -= 16.666; }
+  render();
+}
+/* ---------- boot ---------- */
+(function() {
+  // optional debug warp: index.html?warp=LEVEL:TILE_X
+  var m = location.search.match(/warp=(\d+)(?::(\d+))?/);
+  if (m) G.warp = { lvl: parseInt(m[1], 10), tx: m[2] ? parseInt(m[2], 10) : 10 };
+  loadLevel(0); // preload so menu background entities exist
+  if (G.warp) {
+    G.score = 0; G.lives = 3;
+    loadLevel(Math.min(G.warp.lvl, LEVELS.length - 1));
+    G.player.x = Math.min(G.warp.tx, G.W - 3) * TILE;
+    G.player.y = 8 * TILE;
+    setState('play');
+  } else {
+    setState('menu');
+  }
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

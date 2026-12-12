@@ -1,0 +1,286 @@
+<script>
+/* ============================================================
+   PART 2: procedural pixel-art factory (tiles, pipes, items)
+   ============================================================ */
+function mulberry32(a) {
+  return function() {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    var t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function mkCanvas(w, h) { var c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+/* ---------- theme palettes ---------- */
+var THEMES = [
+  { name: 'PIPE WORLD',        skyTop:'#7ec8f0', skyBot:'#bfe8f7', blA:'#9aa4ae', blB:'#5e6872', blD:'#3a424c',
+    pipeL:'#7ee060', pipeM:'#3aa832', pipeD:'#1e6e1e', pipeHL:'#c8ffb0', deco:'pipes', glow:'#eaf6ff' },
+  { name: 'WATER PRESSURE',    skyTop:'#5a9fdc', skyBot:'#8fc3e8', blA:'#88b0c8', blB:'#4a7a9a', blD:'#2a4a66',
+    pipeL:'#7ad0d8', pipeM:'#2e8ea0', pipeD:'#175a6a', pipeHL:'#c0f2ff', deco:'tanks', glow:'#dff4ff' },
+  { name: 'FIRE PIPES',        skyTop:'#3a2430', skyBot:'#7a3826', blA:'#a08880', blB:'#6a5048', blD:'#3e2c28',
+    pipeL:'#e8a050', pipeM:'#b85c20', pipeD:'#6e320e', pipeHL:'#ffd090', deco:'furnace', glow:'#ffb060' },
+  { name: 'UNDERGROUND SEWER', skyTop:'#1c2a20', skyBot:'#2e3e28', blA:'#6e7a62', blB:'#45503e', blD:'#28301f',
+    pipeL:'#88b878', pipeM:'#4e8a3e', pipeD:'#2a5420', pipeHL:'#c0e8a8', deco:'sewer', glow:'#b8d8a0' },
+  { name: 'THE BIG PUMP',      skyTop:'#4a3a68', skyBot:'#7a5a8e', blA:'#9a92a8', blB:'#5e5870', blD:'#38334a',
+    pipeL:'#e0b050', pipeM:'#a87820', pipeD:'#6a4a10', pipeHL:'#ffe0a0', deco:'pump', glow:'#f0e0ff' }
+];
+
+/* ---------- solid metal block ---------- */
+function drawBlock(g, x, y, th) {
+  g.fillStyle = th.blB; g.fillRect(x, y, 16, 16);
+  g.fillStyle = th.blA; g.fillRect(x + 1, y + 1, 14, 13);
+  g.fillStyle = th.blD; g.fillRect(x + 1, y + 14, 14, 2); g.fillRect(x + 14, y + 1, 2, 14);
+  g.fillStyle = th.blA; g.fillRect(x, y, 16, 2); g.fillRect(x, y, 2, 16);
+  g.fillStyle = th.blD;
+  g.fillRect(x + 3, y + 4, 2, 2); g.fillRect(x + 11, y + 4, 2, 2);
+  g.fillRect(x + 3, y + 10, 2, 2); g.fillRect(x + 11, y + 10, 2, 2);
+}
+/* one-way thin grate platform */
+function drawGrate(g, x, y, th) {
+  g.fillStyle = th.blD; g.fillRect(x, y, 16, 6);
+  g.fillStyle = th.blA; g.fillRect(x, y, 16, 3);
+  g.fillStyle = th.blB;
+  for (var i = 1; i < 15; i += 3) g.fillRect(x + i, y + 4, 2, 2);
+}
+/* ---------- pipe auto-tiler ----------
+   mask bits: 1 up, 2 down, 4 left, 8 right                */
+function drawPipeTile(g, x, y, mask, th, jointPhase) {
+  var up = mask & 1, dn = mask & 2, lf = mask & 4, rt = mask & 8;
+  var vert = (up || dn), hor = (lf || rt);
+  var P = g.fillStyle;
+  function vshaft(px, py) { // 12 wide
+    g.fillStyle = th.pipeD; g.fillRect(px + 1, py, 14, 16);
+    g.fillStyle = th.pipeM; g.fillRect(px + 2, py, 12, 16);
+    g.fillStyle = th.pipeHL; g.fillRect(px + 4, py, 2, 16);
+    g.fillStyle = th.pipeD; g.fillRect(px + 11, py, 2, 16);
+  }
+  function hshaft(px, py) { // 12 tall
+    g.fillStyle = th.pipeD; g.fillRect(px, py + 1, 16, 14);
+    g.fillStyle = th.pipeM; g.fillRect(px, py + 2, 16, 12);
+    g.fillStyle = th.pipeHL; g.fillRect(px, py + 4, 16, 2);
+    g.fillStyle = th.pipeD; g.fillRect(px, py + 11, 16, 2);
+  }
+  function flangeH(px, py) { // horizontal ring across a vertical shaft
+    g.fillStyle = th.pipeD; g.fillRect(px, py, 16, 5);
+    g.fillStyle = th.pipeM; g.fillRect(px + 1, py + 1, 14, 3);
+    g.fillStyle = th.pipeHL; g.fillRect(px + 2, py + 1, 10, 1);
+    g.fillStyle = th.pipeD; g.fillRect(px, py + 4, 16, 1);
+  }
+  function flangeV(px, py) {
+    g.fillStyle = th.pipeD; g.fillRect(px, py, 5, 16);
+    g.fillStyle = th.pipeM; g.fillRect(px + 1, py + 1, 3, 14);
+    g.fillStyle = th.pipeHL; g.fillRect(px + 1, py + 2, 1, 10);
+    g.fillStyle = th.pipeD; g.fillRect(px + 4, py, 1, 16);
+  }
+  function capTop(px, py) { // closed cap facing up
+    g.fillStyle = th.pipeD; g.fillRect(px, py, 16, 6);
+    g.fillStyle = th.pipeM; g.fillRect(px + 2, py + 1, 12, 4);
+    g.fillStyle = th.pipeHL; g.fillRect(px + 3, py + 1, 8, 1);
+  }
+  function capBot(px, py) {
+    g.fillStyle = th.pipeD; g.fillRect(px, py + 10, 16, 6);
+    g.fillStyle = th.pipeM; g.fillRect(px + 2, py + 11, 12, 4);
+  }
+  if (vert && hor) { // elbow or T or cross: draw both shafts
+    if (up) vshaft(x, y); else capBot(x, y);
+    if (dn) vshaft(x, y); else capTop(x, y);
+    if (lf) hshaft(x, y); else { g.fillStyle = th.pipeD; g.fillRect(x, y + 2, 3, 12); }
+    if (rt) hshaft(x, y); else { g.fillStyle = th.pipeD; g.fillRect(x + 13, y + 2, 3, 12); }
+    // joint ring
+    if (up && dn && (lf || rt)) flangeH(x, y + (jointPhase ? 6 : 8));
+    if ((lf && rt) && (up || dn)) flangeV(x + (jointPhase ? 6 : 8), y);
+  } else if (vert) {
+    if (up) vshaft(x, y); else capTop(x, y);
+    if (dn) vshaft(x, y); else capBot(x, y);
+    if (up && dn && jointPhase) flangeH(x, y + 6);
+    if (!up && dn) flangeH(x, y);       // top cap gets rim
+    if (up && !dn) flangeH(x, y + 11);  // bottom cap rim
+  } else if (hor) {
+    if (lf) hshaft(x, y); else { g.fillStyle = th.pipeD; g.fillRect(x, y + 2, 4, 12); g.fillStyle = th.pipeM; g.fillRect(x + 1, y + 3, 3, 10); }
+    if (rt) hshaft(x, y); else { g.fillStyle = th.pipeD; g.fillRect(x + 12, y + 2, 4, 12); g.fillStyle = th.pipeM; g.fillRect(x + 12, y + 3, 3, 10); }
+    if (lf && rt && jointPhase) flangeV(x + 6, y);
+  } else { // isolated stub = closed cap both
+    capTop(x, y); capBot(x, y);
+  }
+}
+/* broken pipe: jagged edge on first open side */
+function drawBrokenPipe(g, x, y, mask, th) {
+  drawPipeTile(g, x, y, mask & ~(mask & 0), th, false);
+  var open = [];
+  if (!(mask & 1)) open.push('u');
+  if (!(mask & 2)) open.push('d');
+  if (!(mask & 4)) open.push('l');
+  if (!(mask & 8)) open.push('r');
+  if (!open.length) return;
+  var side = open[0], g1 = g;
+  g1.fillStyle = th.pipeD;
+  if (side === 'u') {
+    g1.fillRect(x + 2, y, 12, 3);
+    g1.fillStyle = '#12100c';
+    g1.fillRect(x + 3, y + 2, 10, 2);
+    for (var i = 0; i < 5; i++) g1.fillRect(x + 2 + i * 3 + (i % 2), y + 2 + (i % 2) * 2, 2, 2);
+  } else if (side === 'd') {
+    g1.fillRect(x + 2, y + 13, 12, 3);
+    g1.fillStyle = '#12100c';
+    g1.fillRect(x + 3, y + 12, 10, 2);
+    for (var j = 0; j < 5; j++) g1.fillRect(x + 2 + j * 3 + ((j + 1) % 2), y + 12 - (j % 2) * 2, 2, 2);
+  } else if (side === 'l') {
+    g1.fillRect(x, y + 2, 3, 12);
+    g1.fillStyle = '#12100c';
+    g1.fillRect(x + 2, y + 3, 2, 10);
+    for (var k = 0; k < 5; k++) g1.fillRect(x + 2 - (k % 2) * 2, y + 2 + k * 3 + (k % 2), 2, 2);
+  } else {
+    g1.fillRect(x + 13, y + 2, 3, 12);
+    g1.fillStyle = '#12100c';
+    g1.fillRect(x + 12, y + 3, 2, 10);
+    for (var m = 0; m < 5; m++) g1.fillRect(x + 12 + (m % 2) * 2, y + 2 + m * 3 + ((m + 1) % 2), 2, 2);
+  }
+}
+/* ---------- collectible sprites (12x12 pixel maps) ---------- */
+var ITEM_ART = (function() {
+  var defs = {
+    wrench:   { pts: 50,  cols: {a:'#c8d0d8', b:'#8890a0', c:'#4a505c', d:'#ffa40c', e:'#e8820c'},
+      map: ["............",
+            "....aa......",
+            "...aaaa.....",
+            "...abba.....",
+            "....aba.....",
+            "....aba.....",
+            "...daba.....",
+            "..ddaba.....",
+            ".ddaabba....",
+            ".dcaabba....",
+            "..ccaaa.....",
+            "...ccc......"] },
+    pipewrench: { pts: 100, cols: {a:'#d84030', b:'#9a2318', c:'#c8d0d8', d:'#78808c', e:'#3e4450'},
+      map: ["............",
+            ".ccaa.......",
+            ".caaaa......",
+            ".caacca.....",
+            ".cc..cca....",
+            "......cca...",
+            ".......cca..",
+            "........cca.",
+            ".........cce",
+            "........dce.",
+            ".......dce..",
+            "......dce..."] },
+    screwdriver: { pts: 75, cols: {a:'#ffd23c', b:'#e8a20c', c:'#c8d0d8', d:'#686e78'},
+      map: ["............",
+            "...aaaa.....",
+            "..aaaaaa....",
+            "..abbbba....",
+            "...abba.....",
+            "....cc......",
+            "....cc......",
+            "....cc......",
+            "....cc......",
+            "....dc......",
+            "....d.......",
+            "............"] },
+    hammer: { pts: 100, cols: {a:'#c8d0d8', b:'#78808c', c:'#b87838', d:'#8a5424', e:'#3e4450'},
+      map: ["............",
+            "..aaaaaa....",
+            ".aaaaaaaa...",
+            ".aabbeaaa...",
+            ".aabbeaaa...",
+            "...cc.......",
+            "...cc.......",
+            "...cc.......",
+            "...cc.......",
+            "...dc.......",
+            "....d.......",
+            "............"] },
+    nutbolt: { pts: 25, cols: {a:'#c8d0d8', b:'#8890a0', c:'#4a505c'},
+      map: ["............",
+            ".....ccc....",
+            "....caabc...",
+            "...caabbc...",
+            "..ccabbcbcc.",
+            "..cabbcabbc.",
+            "..caabbcbcc.",
+            "...caabbc...",
+            "....caabc...",
+            ".....ccc....",
+            "............",
+            "............"] },
+    fitting: { pts: 40, cols: {a:'#e8c060', b:'#b8902e', c:'#8a6a1a', d:'#f4e0a0'},
+      map: ["............",
+            "..aaaaaa....",
+            ".adaaaaba...",
+            ".aa....ba...",
+            ".aa....ba...",
+            ".aa....ba...",
+            ".aa..cccca..",
+            ".aaaaaacca..",
+            "..aaaaaca...",
+            "............",
+            "............",
+            "............"] },
+    toolbox: { pts: 250, cols: {a:'#e04838', b:'#a02818', c:'#f4f4f4', d:'#c8d0d8', e:'#5a2018', f:'#ffa40c'},
+      map: ["............",
+            "....dddd....",
+            "...d....d...",
+            ".aaaaaaaaa..",
+            ".abaaaaaba..",
+            ".aaaclcaaa..",
+            ".abaaaaaba..",
+            ".aaeaaaeaa..",
+            ".aaaaeaaaa..",
+            ".abaaeaaiba.",
+            ".aaaaaaaaa..",
+            ".bbbbbbbbbb."] }
+  };
+  var out = {};
+  for (var k in defs) {
+    var d = defs[k];
+    var c = mkCanvas(12, 12), g = c.getContext('2d');
+    for (var y = 0; y < 12; y++)
+      for (var x = 0; x < 12; x++) {
+        var ch = d.map[y].charAt(x);
+        if (ch !== '.') { g.fillStyle = d.cols[ch]; g.fillRect(x, y, 1, 1); }
+      }
+    out[k] = { img: c, pts: d.pts };
+  }
+  return out;
+})();
+var ITEM_ORDER = ['nutbolt', 'wrench', 'screwdriver', 'pipewrench', 'hammer', 'fitting', 'toolbox'];
+var ITEM_CH = { '5':'nutbolt', '1':'wrench', '3':'screwdriver', '2':'pipewrench', '4':'hammer', '6':'fitting', '7':'toolbox' };
+
+/* ---------- pump platform sprite (48 x 20) ---------- */
+function buildPumpSprite() {
+  var c = mkCanvas(48, 22), g = c.getContext('2d');
+  // wooden base plank
+  g.fillStyle = '#6e4a24'; g.fillRect(0, 14, 48, 8);
+  g.fillStyle = '#8a5e2e'; g.fillRect(0, 14, 48, 4);
+  g.fillStyle = '#4e320f'; g.fillRect(0, 20, 48, 2);
+  g.fillStyle = '#3e2a12';
+  for (var i = 4; i < 48; i += 10) g.fillRect(i, 15, 1, 6);
+  // bolts
+  g.fillStyle = '#c8d0d8'; g.fillRect(2, 16, 2, 2); g.fillRect(44, 16, 2, 2);
+  // bright red pump head (left-top)
+  g.fillStyle = '#8f1d12'; g.fillRect(4, 8, 12, 7);
+  g.fillStyle = '#d62b1e'; g.fillRect(5, 5, 10, 10);
+  g.fillStyle = '#ff5a48'; g.fillRect(6, 5, 3, 10);
+  g.fillStyle = '#8f1d12'; g.fillRect(5, 14, 10, 2);
+  g.fillStyle = '#c8d0d8'; g.fillRect(8, 2, 4, 3); // top cap
+  // silver nozzle to the right
+  g.fillStyle = '#8890a0'; g.fillRect(15, 8, 6, 3);
+  g.fillStyle = '#c8d0d8'; g.fillRect(21, 7, 2, 5);
+  // gauge dot
+  g.fillStyle = '#f4f4f4'; g.fillRect(9, 8, 2, 2);
+  g.fillStyle = '#2a2a2a'; g.fillRect(9, 9, 1, 1);
+  return c;
+}
+var PUMP_IMG = buildPumpSprite();
+/* pump lever handle drawn at runtime so it can animate */
+function drawPumpLever(g, x, y, phase) {
+  // wooden handle sticking up from pump head, knob on top; bobs
+  var lift = Math.round(Math.sin(phase) * 2);
+  g.fillStyle = '#8a5e2e'; g.fillRect(x + 9, y - 6 + lift, 3, 9);
+  g.fillStyle = '#6e4a24'; g.fillRect(x + 11, y - 6 + lift, 1, 9);
+  g.fillStyle = '#d62b1e'; g.fillRect(x + 7, y - 9 + lift, 7, 4);
+  g.fillStyle = '#ff5a48'; g.fillRect(x + 8, y - 9 + lift, 3, 2);
+}
+</script>
