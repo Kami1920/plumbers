@@ -4,6 +4,8 @@ A complete, playable retro pixel-art platformer in a **single self-contained HTM
 No install, no build step, no network needed — just open the file in any modern desktop or
 mobile browser.
 
+https://plumbers-theta.vercel.app
+
 ## Run it
 
 - Open `plumbers.html` in Chrome / Edge / Firefox / Safari (double-click it, or serve it from any web server).
